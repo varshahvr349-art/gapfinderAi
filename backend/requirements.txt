@@ -1,0 +1,12 @@
+fastapi==0.115.9
+uvicorn[standard]==0.34.2
+sqlalchemy==2.0.40
+python-multipart==0.0.20
+pydantic==2.11.4
+python-dotenv==1.1.0
+PyMuPDF==1.25.5
+Pillow==13.0.0
+pytesseract==0.3.13
+chromadb==1.0.9
+sentence-transformers==4.1.0
+google-genai==1.16.1
