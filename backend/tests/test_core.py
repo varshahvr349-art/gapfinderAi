@@ -23,9 +23,11 @@ os.environ["DATABASE_URL"] = "sqlite://"
 os.environ["STORAGE_DIR"] = _api_storage.name
 
 from app.db import Base
-from app.engine import _fallback_topics, analyse_topics, build_plan, generate_quiz, topic_stats, tutor_answer, validate_quiz_answers
-from app.ingestion import extract_pages, make_chunks
-from app.models import Document, QuizAnswer, QuizAttempt, QuizSession, RevisionPlan, Topic, User
+from app.engine import _fallback_topics, _fallback_topics_with_units, _material_evidence, _reconstruct_chunk_text, analyse_topics, build_plan, generate_quiz, topic_stats, tutor_answer, validate_quiz_answers, extract_past_paper_questions, persist_past_paper_questions, map_past_paper_question, refresh_exam_metrics, previous_exam_coverage
+from app.ingestion import extract_pages, extract_pages_with_meta, make_chunks
+from app import ai as ai_module
+from app.ai import GeminiExtractionError
+from app.models import Document, QuizAnswer, QuizAttempt, QuizSession, RevisionPlan, Topic, User, PastPaperQuestion
 from app.rag import delete_document_chunks
 from app.security import hash_password, verify_password
 from app import main as api
@@ -36,17 +38,24 @@ class CoreLogicTests(unittest.TestCase):
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(self.engine)
         self.session = sessionmaker(bind=self.engine)()
+        self.gemini_extraction_patch = patch(
+            "app.ingestion.extract_document_json",
+            side_effect=GeminiExtractionError("Gemini is disabled in unit tests.")
+        )
+        self.gemini_extraction_patch.start()
         self.user = User(name="Test Student", email="test@example.com", password=hash_password("safe-passphrase"))
         self.session.add(self.user)
         self.session.commit()
 
     def tearDown(self):
+        self.gemini_extraction_patch.stop()
         self.session.close()
         self.engine.dispose()
 
     def add_topic(self, score=None, total=5, exam_importance=50):
         topic = Topic(
             user_id=self.user.id, name="Optical Fibre", description="",
+            syllabus_verified=True,
             exam_frequency=1, exam_weight=1.35, exam_importance=exam_importance
         )
         self.session.add(topic)
@@ -57,6 +66,38 @@ class CoreLogicTests(unittest.TestCase):
             ))
             self.session.commit()
         return topic
+
+    def test_gemini_model_name_normalizes_display_name(self):
+        with patch.dict(os.environ, {"GEMINI_MODEL": "Gemini 3.5 Flash-Lite"}):
+            self.assertEqual(ai_module._model_name(), "gemini-3.5-flash-lite")
+
+    def test_gemini_model_name_uses_current_default_when_unset(self):
+        with patch.dict(os.environ, {"GEMINI_MODEL": ""}):
+            self.assertEqual(ai_module._model_name(), "gemini-3.5-flash-lite")
+
+    def test_gemini_model_name_rejects_non_model_configuration(self):
+        with patch.dict(os.environ, {"GEMINI_MODEL": "not-a-model"}):
+            with self.assertRaisesRegex(GeminiExtractionError, "Invalid GEMINI_MODEL"):
+                ai_module._model_name()
+
+    def test_gemini_404_reports_model_problem_without_retrying(self):
+        class NotFoundError(Exception):
+            code = 404
+
+        class NotFoundClient:
+            def __init__(self):
+                self.models = self
+                self.calls = 0
+
+            def generate_content(self, **kwargs):
+                self.calls += 1
+                raise NotFoundError()
+
+        client = NotFoundClient()
+        with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-3.5-flash-lite"}):
+            with self.assertRaisesRegex(GeminiExtractionError, "HTTP 404.*model or endpoint not found"):
+                ai_module._generate_with_retry(client, "extract")
+        self.assertEqual(client.calls, 1)
 
     def test_topic_score_classification_and_gap(self):
         cases = [
@@ -138,15 +179,17 @@ class CoreLogicTests(unittest.TestCase):
         )
         self.assertEqual(names, ["Telephone operation", "Quality of Service", "Optical Fibre"])
 
-    def test_past_paper_frequency_uses_distinct_uploaded_papers_and_0_100_importance(self):
+    def test_past_paper_frequency_uses_only_persisted_mapped_questions(self):
         syllabus_doc = Document(
             user_id=self.user.id, filename="syllabus.txt", doc_type="Syllabus", pages=1
         )
         paper_one = Document(
-            user_id=self.user.id, filename="paper-one.txt", doc_type="Past Papers", pages=1
+            user_id=self.user.id, filename="paper-one.txt", doc_type="Past Papers", pages=1,
+            processing_status="Processed"
         )
         paper_two = Document(
-            user_id=self.user.id, filename="paper-two.txt", doc_type="Past Papers", pages=1
+            user_id=self.user.id, filename="paper-two.txt", doc_type="Past Papers", pages=1,
+            processing_status="Processed"
         )
         self.session.add_all([syllabus_doc, paper_one, paper_two])
         self.session.commit()
@@ -154,20 +197,24 @@ class CoreLogicTests(unittest.TestCase):
             "text": "UNIT I\nTelephone operation\nOptical Fibre",
             "metadata": {"document_id": syllabus_doc.id, "filename": syllabus_doc.filename}
         }]
-        paper_chunks = [
-            {"text": "Telephone operation and signalling.", "metadata": {"document_id": paper_one.id, "filename": paper_one.filename}},
-            {"text": "Telephone operation troubleshooting.", "metadata": {"document_id": paper_two.id, "filename": paper_two.filename}},
-        ]
-        ai_topics = [
-            {"name": "Telephone operation", "description": ""},
-            {"name": "Optical Fibre", "description": ""},
-        ]
-        with patch("app.engine.get_chunks", side_effect=[syllabus_chunks, paper_chunks]), patch(
-            "app.engine.ask_json", return_value=ai_topics
-        ):
+        with patch("app.engine.get_chunks", side_effect=[syllabus_chunks, []]):
             topics = analyse_topics(self.session, self.user.id)
+        telephone_topic = next(topic for topic in topics if topic.name == "Telephone operation")
+        for document, question_count in ((paper_one, 2), (paper_two, 1)):
+            for question_number in range(1, question_count + 1):
+                self.session.add(PastPaperQuestion(
+                    user_id=self.user.id, document_id=document.id,
+                    question_number=str(question_number),
+                    question_text="Explain Telephone operation.",
+                    marks=5, source_filename=document.filename, page_number=1,
+                    topic_id=telephone_topic.id, mapping_status="Mapped",
+                    mapping_evidence="Exact syllabus topic text appears."
+                ))
+        self.session.commit()
+        refresh_exam_metrics(self.session, self.user.id)
+        self.session.commit()
         stats = {row["name"]: row for row in topic_stats(self.session, self.user.id)}
-        self.assertEqual(stats["Telephone operation"]["exam_frequency"], 2)
+        self.assertEqual(stats["Telephone operation"]["exam_frequency"], 3)
         self.assertEqual(stats["Telephone operation"]["exam_importance"], 100)
         self.assertEqual(stats["Optical Fibre"]["exam_frequency"], 0)
         self.assertEqual(stats["Optical Fibre"]["exam_importance"], 0)
@@ -226,6 +273,471 @@ class CoreLogicTests(unittest.TestCase):
 
     def test_empty_extracted_content_is_not_chunked(self):
         self.assertEqual(make_chunks([(1, "   \n\t  ")], "empty.txt", "Syllabus"), [])
+
+    def test_gemini_direct_image_extraction_preserves_page_and_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image_path = Path(directory) / "syllabus.jpeg"
+            Image.new("RGB", (40, 40), "white").save(image_path)
+            gemini_result = {
+                "page": 1,
+                "text": "UNIT I\nIntroduction to AI",
+            }
+            with patch("app.ingestion.extract_document_json", return_value=gemini_result):
+                result = extract_pages_with_meta(str(image_path))
+            self.assertEqual(result["source"], "gemini")
+            self.assertEqual(result["pages"], [(1, "UNIT I\nIntroduction to AI")])
+
+    def test_gemini_pdf_page_batch_preserves_page_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pdf_path = Path(directory) / "material.pdf"
+            with fitz.open() as pdf:
+                for text in ("Page one content", "Page two content"):
+                    page = pdf.new_page()
+                    page.insert_text((72, 72), text)
+                pdf.save(pdf_path)
+            direct = GeminiExtractionError("direct PDF input unavailable")
+            batch_result = {
+                "pages": [
+                    {"page": 1, "text": "Page one content"},
+                    {"page": 2, "text": "Page two content"},
+                ]
+            }
+            with patch("app.ingestion.extract_document_json", side_effect=[direct, batch_result]):
+                result = extract_pages_with_meta(str(pdf_path))
+            self.assertEqual(result["source"], "gemini")
+            self.assertEqual(result["pages"], [
+                (1, "Page one content"),
+                (2, "Page two content"),
+            ])
+
+    def test_gemini_temporary_api_failure_retries_with_backoff(self):
+        class TemporaryFailureClient:
+            def __init__(self):
+                self.models = self
+                self.calls = 0
+            def generate_content(self, **kwargs):
+                self.calls += 1
+                if self.calls < 3:
+                    raise RuntimeError("503 unavailable")
+                return Mock(text='{"pages":[]}')
+        client = TemporaryFailureClient()
+        with patch("app.ai.time.sleep") as sleep:
+            raw = ai_module._generate_with_retry(client, "extract")
+        self.assertEqual(client.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertIn("pages", raw)
+
+    def test_gemini_permanent_api_failure_is_not_silently_accepted(self):
+        class PermanentFailureClient:
+            def __init__(self):
+                self.models = self
+            def generate_content(self, **kwargs):
+                raise RuntimeError("429 resource exhausted")
+        with patch("app.ai.time.sleep"):
+            with self.assertRaisesRegex(GeminiExtractionError, "HTTP 429: rate limit exceeded"):
+                ai_module._generate_with_retry(PermanentFailureClient(), "extract")
+
+    def test_gemini_503_reports_service_unavailable_after_retries(self):
+        class UnavailableClient:
+            def __init__(self):
+                self.models = self
+                self.calls = 0
+
+            def generate_content(self, **kwargs):
+                self.calls += 1
+                raise RuntimeError("503 unavailable")
+
+        client = UnavailableClient()
+        with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-3.5-flash-lite"}):
+            with patch("app.ai.time.sleep"):
+                with self.assertRaisesRegex(
+                    GeminiExtractionError,
+                    "HTTP 503: service temporarily unavailable after retries"
+                ):
+                    ai_module._generate_with_retry(client, "extract")
+        self.assertEqual(client.calls, 3)
+
+    def test_previous_question_extraction_preserves_text_marks_unit_and_page(self):
+        document = Document(
+            user_id=self.user.id, filename="previous-paper.pdf",
+            doc_type="Past Papers", pages=1
+        )
+        questions = extract_past_paper_questions(
+            [(3, "UNIT I - Foundations\n1. Explain optical fibre communication. (10 Marks)\n2) Describe telephone operation.")],
+            document,
+        )
+        self.assertEqual(len(questions), 2)
+        self.assertEqual(questions[0]["question_number"], "1")
+        self.assertEqual(questions[0]["question_text"], "Explain optical fibre communication.")
+        self.assertEqual(questions[0]["marks"], 10)
+        self.assertEqual(questions[0]["unit"], "I - Foundations")
+        self.assertEqual(questions[0]["page_number"], 3)
+        self.assertEqual(questions[0]["source_filename"], "previous-paper.pdf")
+
+    def test_previous_question_persistence_prevents_duplicates_and_maps_exact_topic(self):
+        topic = Topic(
+            user_id=self.user.id, name="Optical Fibre",
+            unit="I", syllabus_verified=True,
+            exam_frequency=0, exam_importance=None
+        )
+        document = Document(
+            user_id=self.user.id, filename="paper.txt",
+            doc_type="Past Papers", pages=1
+        )
+        self.session.add_all([topic, document])
+        self.session.commit()
+        pages = [(1, "UNIT I\n1. Explain Optical Fibre communication. (5 Marks)")]
+
+        persist_past_paper_questions(self.session, self.user.id, document, pages)
+        persist_past_paper_questions(self.session, self.user.id, document, pages)
+
+        rows = self.session.query(PastPaperQuestion).filter_by(
+            user_id=self.user.id, document_id=document.id
+        ).all()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].question_number, "1")
+        self.assertEqual(rows[0].marks, 5)
+        self.assertEqual(rows[0].topic_id, topic.id)
+        self.assertEqual(rows[0].mapping_status, "Mapped")
+        self.assertIn("Exact syllabus topic text", rows[0].mapping_evidence)
+
+    def test_previous_exam_coverage_uses_unique_verified_questions_and_excludes_unmapped(self):
+        topics = [
+            Topic(user_id=self.user.id, name="Graph Theory", syllabus_verified=True),
+            Topic(user_id=self.user.id, name="Algorithms", syllabus_verified=True),
+        ]
+        papers = [
+            Document(
+                user_id=self.user.id, filename=f"paper-{index}.txt",
+                doc_type="Past Papers", pages=1, processing_status="Processed",
+                extraction_source="text",
+            )
+            for index in range(1, 3)
+        ]
+        self.session.add_all(topics + papers)
+        self.session.commit()
+        self.session.add_all([
+            PastPaperQuestion(
+                user_id=self.user.id, document_id=papers[0].id,
+                question_number="1", question_text="Explain graph theory.",
+                source_filename=papers[0].filename, page_number=1,
+                topic_id=topics[0].id, mapping_status="Mapped",
+            ),
+            PastPaperQuestion(
+                user_id=self.user.id, document_id=papers[1].id,
+                question_number="2", question_text="EXPLAIN GRAPH THEORY!",
+                source_filename=papers[1].filename, page_number=1,
+                topic_id=topics[0].id, mapping_status="Mapped",
+            ),
+            PastPaperQuestion(
+                user_id=self.user.id, document_id=papers[1].id,
+                question_number="3", question_text="Describe algorithms.",
+                source_filename=papers[1].filename, page_number=1,
+                topic_id=topics[1].id, mapping_status="Mapped",
+            ),
+            PastPaperQuestion(
+                user_id=self.user.id, document_id=papers[1].id,
+                question_number="4", question_text="Unmapped question fragment.",
+                source_filename=papers[1].filename, page_number=1,
+                mapping_status="Unmapped",
+            ),
+            PastPaperQuestion(
+                user_id=self.user.id, document_id=papers[1].id,
+                question_number="5", question_text="Instructions to candidates: explain graph theory.",
+                source_filename=papers[1].filename, page_number=1,
+                topic_id=topics[0].id, mapping_status="Mapped",
+            ),
+            PastPaperQuestion(
+                user_id=self.user.id, document_id=papers[1].id,
+                question_number="6", question_text="Registration details for algorithms.",
+                source_filename=papers[1].filename, page_number=1,
+                topic_id=topics[1].id, mapping_status="Mapped",
+            ),
+        ])
+        self.session.commit()
+
+        result = previous_exam_coverage(self.session, self.user.id)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(result["verified_question_count"], 2)
+        self.assertEqual(result["topics"], [
+            {"topic_name": "Algorithms", "coverage_percent": 50.0},
+            {"topic_name": "Graph Theory", "coverage_percent": 50.0},
+        ])
+        response = api.past_questions(self.user.id, self.session)
+        self.assertNotIn("questions", response)
+        self.assertEqual(response["coverage"], result["topics"])
+
+    def test_previous_exam_coverage_is_unavailable_for_unreliable_extraction(self):
+        topic = Topic(user_id=self.user.id, name="Graph Theory", syllabus_verified=True)
+        paper = Document(
+            user_id=self.user.id, filename="scan.pdf", doc_type="Past Papers",
+            pages=1, processing_status="Processed", extraction_source="tesseract",
+            extraction_error="OCR fallback was used.",
+        )
+        self.session.add_all([topic, paper])
+        self.session.commit()
+        self.session.add(PastPaperQuestion(
+            user_id=self.user.id, document_id=paper.id, question_number="1",
+            question_text="Explain graph theory.", source_filename=paper.filename,
+            page_number=1, topic_id=topic.id, mapping_status="Mapped",
+        ))
+        self.session.commit()
+
+        result = previous_exam_coverage(self.session, self.user.id)
+
+        self.assertFalse(result["available"])
+        self.assertIsNone(result["topics"][0]["coverage_percent"])
+
+    def test_real_syllabus_fallback_preserves_units_and_excludes_references(self):
+        topics = _fallback_topics_with_units(
+            "unt -1\nIntroduction to AI, Intelligent Agents\n"
+            "uNtT =i\nProblem Solving by Search-II\n"
+            "vuntr =i\nLogic and Knowledge Representation\n"
+            "TEXT BOOK:\nArtificial Intelligence: A Modern Approach\n"
+            "REFERENCE BOOKS:\nArtificial Intelligence by E. Rich"
+        )
+        names = [name for name, _ in topics]
+        units = [unit for _, unit in topics]
+        self.assertIn("Introduction to AI", names)
+        self.assertIn("Intelligent Agents", names)
+        self.assertNotIn("Artificial Intelligence: A Modern Approach", names)
+        self.assertNotIn("Artificial Intelligence by E. Rich", names)
+        self.assertEqual(units, ["I", "I", "II", "III"])
+
+    def test_syllabus_section_headings_preserve_section_titles_without_promoting_them(self):
+        valid, _ = _fallback_topics_with_units(
+            "Section 1: Engineering Mathematics\n"
+            "Discrete Mathematics: Sets, relations, functions.\n"
+            "Section 9: Databases\n"
+            "ER-model. Relational model: relational algebra, tuple calculus, SQL.\n"
+            "Section 10: Computer Networks\nTCP/IP, HTTP.",
+            include_review=True,
+        )
+        topics = {(name, unit) for name, unit in valid}
+        self.assertIn(("Discrete Mathematics", "Section 1: Engineering Mathematics"), topics)
+        self.assertIn(("Relational model", "Section 9: Databases"), topics)
+        self.assertIn(("TCP/IP", "Section 10: Computer Networks"), topics)
+        self.assertNotIn(("Engineering Mathematics", "Section 1: Engineering Mathematics"), topics)
+        self.assertNotIn(("Databases", "Section 9: Databases"), topics)
+
+    def test_syllabus_splitter_preserves_short_and_parenthetical_topics(self):
+        topics = _fallback_topics_with_units(
+            "Section 1: Fundamentals\n"
+            "Sets, SQL, Number representations and computer arithmetic "
+            "(fixed and floating point). Basics of IP support protocols (ARP,\n"
+            "DHCP, ICMP), Network Address Translation (NAT)."
+        )
+        names = {name for name, _ in topics}
+        self.assertIn("Sets", names)
+        self.assertIn("SQL", names)
+        self.assertIn(
+            "Number representations and computer arithmetic (fixed and floating point)",
+            names,
+        )
+        self.assertIn("Basics of IP support protocols (ARP, DHCP, ICMP)", names)
+        self.assertIn("Network Address Translation (NAT)", names)
+
+    def test_clean_syllabus_terms_are_not_fuzzy_rewritten_from_study_material(self):
+        topics = _fallback_topics_with_units(
+            "UNIT I\nfunctions, Groups, processes, sorting, syntax-directed translation",
+            "functional group process storing transaction",
+        )
+        names = {name for name, _ in topics}
+        self.assertTrue({
+            "functions", "Groups", "processes", "sorting",
+            "syntax-directed translation",
+        }.issubset(names))
+
+    def test_syllabus_chunk_reconstruction_removes_only_overlapping_source_text(self):
+        chunks = [
+            {"text": "first section text", "metadata": {"page": 1, "chunk_index": 0}},
+            {"text": "text continues here", "metadata": {"page": 1, "chunk_index": 1}},
+            {"text": "second page", "metadata": {"page": 2, "chunk_index": 0}},
+        ]
+        self.assertEqual(
+            _reconstruct_chunk_text(chunks),
+            "first section text continues here\nsecond page",
+        )
+
+    def test_material_mapping_requires_all_specific_terms_or_a_single_term_heading(self):
+        partial_evidence = [{"text": "Medium access is discussed without protocol evidence."}]
+        complete_evidence = [{"text": "Medium Access Control coordinates access to a shared medium."}]
+        with patch("app.engine.retrieve", return_value=partial_evidence):
+            self.assertEqual(_material_evidence(self.user.id, "Medium Access Control"), [])
+        with patch("app.engine.retrieve", return_value=complete_evidence):
+            self.assertEqual(
+                _material_evidence(self.user.id, "Medium Access Control"),
+                complete_evidence,
+            )
+        with patch("app.engine.retrieve", return_value=[{"text": "SQL GROUP BY groups database rows."}]):
+            self.assertEqual(_material_evidence(self.user.id, "Groups"), [])
+
+    def test_syllabus_parser_joins_wrapped_topics_and_flags_ambiguous_ocr(self):
+        source = (
+            "UNIT I\nIntroduction to AI, Intelligent Agents, Uninformed\n"
+            "�Search Strategies. Breaditfist search, Deptt-irst search, "
+            "Bidrectonal search, A° search\n"
+            "REFERENCE BOOKS:\nArtificial Intelligence by an author"
+        )
+        valid, review = _fallback_topics_with_units(
+            source,
+            "AI Intelligent Agents Uninformed Search Strategies bidirectional search breadth-first breadthwise A* search",
+            include_review=True,
+        )
+        names = [name for name, _ in valid]
+        self.assertIn("Uninformed Search Strategies", names)
+        self.assertIn("bidirectional search", [name.casefold() for name in names])
+        self.assertIn("a* search", [name.casefold() for name in names])
+        self.assertFalse(any("Artificial Intelligence by" in name for name in names))
+        self.assertIn(("Breaditfist search", "I"), review)
+        self.assertIn(("Deptt-irst search", "I"), review)
+
+    def test_reanalysis_reuses_topics_and_preserves_attempts(self):
+        document = Document(
+            user_id=self.user.id, filename="syllabus.txt",
+            doc_type="Syllabus", pages=1
+        )
+        topic = Topic(
+            user_id=self.user.id, name="Optical Fibre",
+            syllabus_verified=False
+        )
+        self.session.add_all([document, topic])
+        self.session.commit()
+        attempt = QuizAttempt(
+            user_id=self.user.id, topic_id=topic.id, score=4, total=5
+        )
+        self.session.add(attempt)
+        self.session.commit()
+        source = [{
+            "text": "UNIT I\nOptical Fibre",
+            "metadata": {"document_id": document.id, "filename": document.filename}
+        }]
+
+        with patch("app.engine.get_chunks", side_effect=[source, []]):
+            first = analyse_topics(self.session, self.user.id)
+        with patch("app.engine.get_chunks", side_effect=[source, []]):
+            second = analyse_topics(self.session, self.user.id)
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(first[0].id, topic.id)
+        self.assertEqual(second[0].id, topic.id)
+        self.assertTrue(topic.syllabus_verified)
+        self.assertIsNotNone(self.session.get(QuizAttempt, attempt.id))
+        self.assertEqual(self.session.query(Topic).filter_by(user_id=self.user.id).count(), 1)
+
+    def test_analysis_maps_existing_extracted_questions_after_syllabus_validation(self):
+        syllabus = Document(
+            user_id=self.user.id, filename="syllabus.txt",
+            doc_type="Syllabus", pages=1
+        )
+        paper = Document(
+            user_id=self.user.id, filename="paper.txt",
+            doc_type="Past Papers", pages=1, processing_status="Processed"
+        )
+        self.session.add_all([syllabus, paper])
+        self.session.commit()
+        question = PastPaperQuestion(
+            user_id=self.user.id, document_id=paper.id,
+            question_number="1", question_text="Explain Telephone operation.",
+            marks=5, source_filename=paper.filename, page_number=1,
+            mapping_status="Unmapped", mapping_evidence="No topics existed yet."
+        )
+        self.session.add(question)
+        self.session.commit()
+        source = [{
+            "text": "UNIT I\nTelephone operation",
+            "metadata": {"document_id": syllabus.id, "filename": syllabus.filename}
+        }]
+
+        with patch("app.engine.get_chunks", side_effect=[source, []]):
+            analyse_topics(self.session, self.user.id)
+
+        self.session.refresh(question)
+        self.assertEqual(question.mapping_status, "Mapped")
+        self.assertIsNotNone(question.topic_id)
+        self.assertEqual(self.session.get(Topic, question.topic_id).exam_frequency, 1)
+
+    def test_unverified_legacy_topic_is_not_classified(self):
+        topic = Topic(
+            user_id=self.user.id, name="REFERENCE BOOKS: 1",
+            syllabus_verified=False
+        )
+        self.session.add(topic)
+        self.session.commit()
+        with patch("app.engine.retrieve", return_value=[]):
+            stats = topic_stats(self.session, self.user.id)
+        self.assertNotIn(topic.id, {row["id"] for row in stats})
+
+    def test_invalid_quiz_scores_do_not_replace_latest_valid_assessment(self):
+        topic = self.add_topic(score=2)
+        self.session.add(QuizAttempt(
+            user_id=self.user.id, topic_id=topic.id, score=6, total=5
+        ))
+        self.session.commit()
+        with patch("app.engine.retrieve", return_value=[]):
+            stat = next(row for row in topic_stats(self.session, self.user.id) if row["id"] == topic.id)
+        self.assertEqual(stat["accuracy"], 40.0)
+        self.assertEqual(stat["status"], "Weak")
+
+    def test_missing_material_has_no_quiz_and_insufficient_quiz_is_rejected(self):
+        topic = self.add_topic()
+        with patch("app.engine.retrieve", return_value=[]):
+            stat = next(row for row in topic_stats(self.session, self.user.id) if row["id"] == topic.id)
+            with self.assertRaisesRegex(ValueError, "Insufficient study material"):
+                generate_quiz(self.session, self.user.id, topic.id)
+        self.assertEqual(stat["material_status"], "Material Not Found")
+        self.assertFalse(stat["quiz_available"])
+
+    def test_social_screen_ocr_is_not_extracted_as_previous_questions(self):
+        document = Document(
+            user_id=self.user.id, filename="phone-screen.jpeg",
+            doc_type="Past Papers", pages=1
+        )
+        questions = extract_past_paper_questions(
+            [(1, "48) Remix this scene\nB-TECH JNTUH Shorts Live Music")],
+            document,
+        )
+        self.assertEqual(questions, [])
+
+    def test_previous_question_unsupported_mapping_is_unmapped(self):
+        topic = Topic(
+            user_id=self.user.id, name="Optical Fibre",
+            unit="I"
+        )
+        document = Document(
+            user_id=self.user.id, filename="ambiguous.txt",
+            doc_type="Past Papers", pages=1
+        )
+        self.session.add_all([topic, document])
+        self.session.commit()
+
+        topic_id, status, evidence = map_past_paper_question(
+            self.session, self.user.id,
+            "Describe the general properties of an unknown communication system.",
+            "I",
+        )
+        self.assertIsNone(topic_id)
+        self.assertEqual(status, "Unmapped")
+        self.assertIn("No sufficient exact evidence", evidence)
+
+    def test_explicit_question_unit_disambiguates_duplicate_topic_names(self):
+        first = Topic(
+            user_id=self.user.id, name="Search", unit="I",
+            syllabus_verified=True
+        )
+        second = Topic(
+            user_id=self.user.id, name="Search", unit="II",
+            syllabus_verified=True
+        )
+        self.session.add_all([first, second])
+        self.session.commit()
+        topic_id, status, _ = map_past_paper_question(
+            self.session, self.user.id, "Explain Search.", "Unit II"
+        )
+        self.assertEqual(status, "Mapped")
+        self.assertEqual(topic_id, second.id)
 
     def test_chunks_keep_source_order_for_document_reconstruction(self):
         chunks = make_chunks([(2, "Optical fibre communication " * 70)], "notes.txt", "Syllabus", document_id=12)
@@ -528,10 +1040,19 @@ class CoreLogicTests(unittest.TestCase):
             user_id=self.user.id, filename="old-paper.txt", doc_type="Past Papers", pages=1
         )
         remaining = Document(
-            user_id=self.user.id, filename="current-paper.txt", doc_type="Past Papers", pages=1
+            user_id=self.user.id, filename="current-paper.txt", doc_type="Past Papers", pages=1,
+            processing_status="Processed"
         )
         topic = Topic(user_id=self.user.id, name="Optical Fibre", exam_frequency=2, exam_importance=100)
         self.session.add_all([removed, remaining, topic])
+        self.session.commit()
+        self.session.add(PastPaperQuestion(
+            user_id=self.user.id, document_id=remaining.id,
+            question_number="1", question_text="Explain Optical Fibre.",
+            marks=10, source_filename=remaining.filename, page_number=1,
+            topic_id=topic.id, mapping_status="Mapped",
+            mapping_evidence="Exact syllabus topic text appears"
+        ))
         self.session.commit()
 
         with patch("app.main.delete_document_chunks", return_value={"ids": []}), patch(
@@ -570,7 +1091,11 @@ class CoreLogicTests(unittest.TestCase):
     def test_quiz_generation_uses_retrieved_material(self):
         topic = self.add_topic()
         material = [{
-            "text": "Optical fibre transmits signals through light in a glass strand.",
+            "text": (
+                "Optical fibre transmits signals through light in a glass strand. "
+                "The signal is guided through the fibre and can carry communication "
+                "information over a long distance with low loss."
+            ),
             "metadata": {"filename": "notes.txt", "page": 1}
         }]
         generated = [{

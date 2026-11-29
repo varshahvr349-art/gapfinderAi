@@ -9,10 +9,10 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect, text
 from .db import Base, engine, get_db
-from .models import User, Document, Topic, QuizAttempt, QuizAnswer, QuizSession, RevisionPlan
-from .ingestion import extract_pages, make_chunks
+from .models import User, Document, Topic, QuizAttempt, QuizAnswer, QuizSession, RevisionPlan, PastPaperQuestion
+from .ingestion import extract_pages, extract_pages_with_meta, make_chunks
 from .rag import add_chunks, delete_document_chunks, restore_document_chunks
-from .engine import analyse_topics, topic_stats, generate_quiz, grade_answer, build_plan, tutor_answer, validate_quiz_answers, refresh_exam_metrics
+from .engine import analyse_topics, topic_stats, generate_quiz, grade_answer, build_plan, tutor_answer, validate_quiz_answers, refresh_exam_metrics, persist_past_paper_questions, previous_exam_coverage
 from .security import hash_password, verify_password
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -26,6 +26,25 @@ if "exam_importance" not in {column["name"] for column in inspect(engine).get_co
 if "storage_name" not in {column["name"] for column in inspect(engine).get_columns("documents")}:
     with engine.begin() as connection:
         connection.execute(text("ALTER TABLE documents ADD COLUMN storage_name VARCHAR(255)"))
+if "unit" not in {column["name"] for column in inspect(engine).get_columns("topics")}:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE topics ADD COLUMN unit VARCHAR(200) DEFAULT ''"))
+if "syllabus_verified" not in {column["name"] for column in inspect(engine).get_columns("topics")}:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE topics ADD COLUMN syllabus_verified BOOLEAN DEFAULT 0"))
+if "review_required" not in {column["name"] for column in inspect(engine).get_columns("topics")}:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE topics ADD COLUMN review_required BOOLEAN DEFAULT 0"))
+document_columns = {column["name"] for column in inspect(engine).get_columns("documents")}
+if "processing_status" not in document_columns:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE documents ADD COLUMN processing_status VARCHAR(40) DEFAULT 'Pending'"))
+if "extraction_error" not in document_columns:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE documents ADD COLUMN extraction_error TEXT"))
+if "extraction_source" not in document_columns:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE documents ADD COLUMN extraction_source VARCHAR(30) DEFAULT 'Unknown'"))
 
 app = FastAPI(title="GapFinder AI API", version="1.0.0")
 frontend_origins = [
@@ -134,19 +153,25 @@ async def upload(user_id: int = Form(...), doc_type: str = Form(...), file: Uplo
         raise HTTPException(413, "File size limit is 20 MB")
     target.write_bytes(content)
     try:
-        pages = extract_pages(str(target))
+        extraction = extract_pages_with_meta(str(target))
+        pages = extraction["pages"]
         chunks = make_chunks(pages, safe_name, doc_type)
         if not chunks:
             raise ValueError("No readable text could be extracted, even after OCR. Check that the PDF pages contain legible text.")
         doc = Document(
             user_id=user_id, filename=safe_name, storage_name=target.name,
-            doc_type=doc_type, pages=len(pages)
+            doc_type=doc_type, pages=len(pages),
+            extraction_source=extraction["source"],
+            extraction_error=extraction["fallback_error"],
+            processing_status="Processed" if chunks else "Extraction Failed",
         )
         db.add(doc)
         db.commit()
         db.refresh(doc)
         chunks = make_chunks(pages, safe_name, doc_type, document_id=doc.id)
         add_chunks(user_id, chunks)
+        if doc_type == "Past Papers":
+            persist_past_paper_questions(db, user_id, doc, pages)
     except RuntimeError as exc:
         db.rollback()
         if "doc" in locals() and doc.id:
@@ -168,13 +193,24 @@ async def upload(user_id: int = Form(...), doc_type: str = Form(...), file: Uplo
             db.commit()
         target.unlink(missing_ok=True)
         raise
-    return {"id": doc.id, "filename": safe_name, "doc_type": doc_type, "pages": len(pages), "chunks": len(chunks)}
+    return {
+        "id": doc.id,
+        "filename": safe_name,
+        "doc_type": doc_type,
+        "pages": len(pages),
+        "chunks": len(chunks),
+        "extraction_source": doc.extraction_source,
+        "extraction_error": doc.extraction_error,
+    }
 
 @app.get("/api/documents/{user_id}")
 def documents(user_id: int, db: Session = Depends(get_db)):
     rows = db.query(Document).filter_by(user_id=user_id).order_by(Document.created_at.desc()).all()
     return [{
         "id": x.id, "filename": x.filename, "doc_type": x.doc_type, "pages": x.pages,
+        "processing_status": x.processing_status,
+        "extraction_source": x.extraction_source,
+        "extraction_error": x.extraction_error,
         "uploaded_at": x.created_at.isoformat()
     } for x in rows]
 
@@ -283,6 +319,10 @@ def delete_document(document_id: int, user_id: int, db: Session = Depends(get_db
                     db.query(QuizAttempt).filter_by(topic_id=topic.id).delete(synchronize_session=False)
                     db.query(QuizSession).filter_by(topic_id=topic.id).delete(synchronize_session=False)
                     db.delete(topic)
+        if doc.doc_type == "Past Papers":
+            db.query(PastPaperQuestion).filter_by(
+                user_id=user_id, document_id=doc.id
+            ).delete(synchronize_session=False)
 
         db.delete(doc)
         if doc.doc_type == "Past Papers":
@@ -386,6 +426,28 @@ def submit_quiz(body: QuizSubmit, db: Session = Depends(get_db)):
 def gaps(user_id: int, db: Session = Depends(get_db)):
     return topic_stats(db, user_id)
 
+@app.get("/api/past-questions/{user_id}")
+def past_questions(user_id: int, db: Session = Depends(get_db)):
+    documents = db.query(Document).filter_by(
+        user_id=user_id, doc_type="Past Papers"
+    ).all()
+    coverage = previous_exam_coverage(db, user_id)
+    return {
+        "coverage_available": coverage["available"],
+        "verified_question_count": coverage["verified_question_count"],
+        "coverage": coverage["topics"],
+        "documents": [
+            {
+                "id": document.id,
+                "filename": document.filename,
+                "status": document.processing_status,
+                "extraction_error": document.extraction_error,
+                "extraction_source": document.extraction_source,
+            }
+            for document in documents
+        ],
+    }
+
 @app.post("/api/plan")
 def save_plan(body: PlanBody, db: Session = Depends(get_db)):
     stats = topic_stats(db, body.user_id)
@@ -414,11 +476,26 @@ def chat(body: ChatBody):
 def dashboard(user_id: int, db: Session = Depends(get_db)):
     stats = topic_stats(db, user_id)
     attempts = db.query(QuizAttempt).filter_by(user_id=user_id).count()
+    review_topics = db.query(Topic).filter_by(
+        user_id=user_id, review_required=True
+    ).order_by(Topic.unit, Topic.name).all()
     return {
         "topics": len(stats), "attempts": attempts,
+        "available_material": sum(1 for x in stats if x["material_status"] == "Material Available"),
+        "partially_covered": sum(1 for x in stats if x["material_status"] == "Material Partially Available"),
+        "missing_material": sum(1 for x in stats if x["material_status"] == "Material Not Found"),
+        "not_evaluated": sum(1 for x in stats if x["status"] == "Not Evaluated"),
         "weak": sum(1 for x in stats if x["status"] == "Weak"),
         "medium": sum(1 for x in stats if x["status"] == "Medium"),
         "strong": sum(1 for x in stats if x["status"] == "Strong"),
+        "review_topics": [
+            {
+                "name": topic.name,
+                "unit": topic.unit,
+                "source_documents": [document.filename for document in topic.source_documents],
+            }
+            for topic in review_topics
+        ],
         "average_accuracy": round(
             sum(x["accuracy"] for x in stats if x["accuracy"] is not None) /
             sum(x["accuracy"] is not None for x in stats), 1

@@ -30,13 +30,18 @@ function App() {
   const [chatQuestion, setChatQuestion] = useState("");
   const [chatAnswer, setChatAnswer] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [pastQuestionData, setPastQuestionData] = useState({coverage: [], documents: []});
 
   const refresh = async () => {
     if (!user) return;
-    const [d, s, p] = await Promise.all([
-      request(`/api/documents/${user.id}`), request(`/api/dashboard/${user.id}`), request(`/api/plan/${user.id}`)
+    const [d, s, p, pq] = await Promise.all([
+      request(`/api/documents/${user.id}`),
+      request(`/api/dashboard/${user.id}`),
+      request(`/api/plan/${user.id}`),
+      request(`/api/past-questions/${user.id}`)
     ]);
     setDocs(d); setDashboard(s); setStats(s.topic_stats || []); setPlan(p.plan || []);
+    setPastQuestionData(pq);
   };
   useEffect(() => { refresh().catch(e => setError(e.message)); }, [user?.id]);
 
@@ -56,12 +61,14 @@ function App() {
   if (!user) return <Login onLogin={login} busy={busy} error={error} />;
   const nav = [
     ["dashboard","Dashboard",ChartNoAxesCombined],["upload","Upload files",FileUp],
-    ["gaps","Knowledge gaps",Brain],["plan","Revision plan",CalendarDays],["tutor","AI tutor",MessageCircle]
+    ["gaps","Knowledge gaps",Brain],["past","Past questions",BookOpen],
+    ["plan","Revision plan",CalendarDays],["tutor","AI tutor",MessageCircle]
   ];
   const upload = async (file, type) => run(async () => {
     const form = new FormData(); form.append("user_id", user.id); form.append("doc_type", type); form.append("file", file);
     const result = await request("/api/upload", {method:"POST", body:form});
-    setMessage(`Uploaded ${result.filename} — ${result.pages} page(s), ${result.chunks} text chunks.`);
+    const fallbackNotice = result.extraction_error ? ` Extraction warning: ${result.extraction_error}` : "";
+    setMessage(`Uploaded ${result.filename} — ${result.pages} page(s), ${result.chunks} text chunks. Extracted with ${result.extraction_source || "the configured extractor"}.${fallbackNotice}`);
     await refresh();
   });
   const deleteDocument = () => {
@@ -117,13 +124,14 @@ function App() {
         <div className="text-xs uppercase tracking-wider text-slate-400 px-3 py-2">Workspace</div>
         {nav.map(([id,label,Icon])=><button key={id} onClick={()=>setPage(id)} className={`w-full flex items-center gap-3 px-3 py-3 rounded-xl text-sm mb-1 ${page===id?"bg-indigo-50 text-indigo-700 font-semibold":"text-slate-600 hover:bg-slate-50"}`}><Icon size={18}/>{label}</button>)}
       </aside>
-      <main className="min-w-0 space-y-5">
+      <main className="min-w-0 space-y-4">
         {error && <div className="bg-red-50 border border-red-200 text-red-700 p-3 rounded-xl text-sm">{error}</div>}
         {message && <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 p-3 rounded-xl text-sm">{message}</div>}
         {busy && <div className="text-sm text-indigo-600 flex items-center gap-2"><RefreshCw size={15} className="animate-spin"/> Working…</div>}
         {page==="dashboard" && <Dashboard data={dashboard} stats={stats} docs={docs} onQuiz={startQuiz} onDelete={setDeleteTarget} />}
         {page==="upload" && <Upload docs={docs} onUpload={upload} onAnalyse={analyse} busy={busy} onDelete={setDeleteTarget}/>}
-        {page==="gaps" && <Gaps stats={stats} onQuiz={startQuiz}/>}
+        {page==="gaps" && <Gaps stats={stats}/>}
+        {page==="past" && <PastQuestions data={pastQuestionData}/>}
         {page==="quiz" && <Quiz topic={selectedTopic} questions={questions} answers={answers} setAnswers={setAnswers} questionIndex={questionIndex} setQuestionIndex={setQuestionIndex} result={quizResult} onSubmit={submitQuiz} busy={busy} onRetest={()=>selectedTopic && startQuiz(selectedTopic)}/>}
         {page==="plan" && <Plan plan={plan} examDate={examDate} setExamDate={setExamDate} hours={hours} setHours={setHours} onGenerate={makePlan}/>}
         {page==="tutor" && <Tutor question={chatQuestion} setQuestion={setChatQuestion} answer={chatAnswer} onAsk={askTutor}/>}
@@ -163,13 +171,20 @@ function Login({onLogin,busy,error}) {
   </div>;
 }
 
-function Section({title,subtitle,children,action}) { return <section className={`${card} p-5 md:p-6`}><div className="flex flex-wrap items-start justify-between gap-3 mb-5"><div><h2 className="font-bold text-xl">{title}</h2>{subtitle&&<p className="text-sm text-slate-500 mt-1">{subtitle}</p>}</div>{action}</div>{children}</section>; }
+function Section({title,subtitle,children,action}) { return <section className={`${card} p-4 md:p-5`}><div className="flex flex-wrap items-start justify-between gap-3 mb-4"><div><h2 className="font-bold text-lg md:text-xl">{title}</h2>{subtitle&&<p className="text-sm text-slate-500 mt-1">{subtitle}</p>}</div>{action}</div>{children}</section>; }
+function topicUnitLabel(unit) { return /^section\b/i.test(unit) ? unit : `Unit ${unit}`; }
 function Dashboard({data,stats,docs,onQuiz,onDelete}) {
-  const tiles=[["Topics identified",data.topics||0,"text-indigo-600"],["Quiz attempts",data.attempts||0,"text-sky-600"],["Weak topics",data.weak||0,"text-rose-600"],["Average accuracy",data.average_accuracy==null?"—":`${data.average_accuracy}%`,"text-emerald-600"]];
+  const tiles=[
+    ["Syllabus topics",data.topics||0,"text-indigo-600"],
+    ["Topics with available material",data.available_material||0,"text-emerald-600"],
+    ["Partially covered Topics",data.partially_covered||0,"text-amber-600"],
+    ["Topics with Missing material",data.missing_material||0,"text-rose-600"]
+  ];
   return <><div><h1 className="text-2xl font-bold">Your learning dashboard</h1><p className="text-slate-500 mt-1">A clear view of what you know and what needs attention.</p></div>
-    <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-3">{tiles.map(([l,v,c])=><div className={`${card} p-5`} key={l}><div className="text-sm text-slate-500">{l}</div><div className={`text-3xl font-bold mt-2 ${c}`}>{v}</div></div>)}</div>
-    <Section title="Topic mastery" subtitle="Take a diagnostic quiz to build your knowledge profile.">
-      {stats.length? <div className="space-y-3">{stats.slice(0,8).map(t=><TopicRow key={t.id} topic={t} onQuiz={onQuiz}/>)}</div>:<Empty text="No topics yet. Upload your syllabus and click Analyse syllabus & papers."/>}
+    <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">{tiles.map(([l,v,c])=><div className={`${card} p-4 md:p-5`} key={l}><div className="text-sm text-slate-500">{l}</div><div className={`text-3xl font-bold mt-2 ${c}`}>{v}</div></div>)}</div>
+    <CoverageSections stats={stats} onQuiz={onQuiz}/>
+    <Section title="Syllabus topics requiring review" subtitle="Uncertain OCR wording is kept out of the verified topic list.">
+      {data.review_topics?.length?<div className="space-y-2">{data.review_topics.map((topic,index)=><div key={`${topic.unit}-${topic.name}-${index}`} className="rounded-xl border border-amber-100 bg-amber-50 p-3"><div className="font-medium">{topic.name}</div><div className="text-xs text-slate-600 mt-1">{topic.unit?`${topicUnitLabel(topic.unit)} · `:""}Confirm this wording against the original syllabus before using it.</div>{topic.source_documents?.length>0&&<div className="text-xs text-slate-500 mt-1">Source: {topic.source_documents.join(", ")}</div>}</div>)}</div>:<Empty text="No uncertain syllabus topics need review."/>}
     </Section>
     <Section title="Uploaded documents" subtitle={`${docs.length} document(s) in your workspace`}>
       <DocumentsList docs={docs} onDelete={onDelete} compact/>
@@ -196,6 +211,8 @@ function DocumentsList({docs,onDelete,compact=false}) {
     <div className="min-w-0 flex-1">
       <div className="truncate text-sm font-medium">{doc.filename}</div>
       <div className="text-xs text-slate-500">{doc.doc_type}{doc.pages!=null?` · ${doc.pages} page(s)`:""}</div>
+      {doc.extraction_source&&<div className="text-xs text-slate-500">Extraction: {doc.extraction_source}</div>}
+      {doc.extraction_error&&<div className="text-xs text-amber-700 mt-1">{doc.extraction_error}</div>}
       {doc.uploaded_at&&<div className="text-xs text-slate-400">Uploaded {new Date(doc.uploaded_at).toLocaleString()}</div>}
     </div>
     <button type="button" onClick={()=>onDelete(doc)} aria-label={`Delete ${doc.filename}`} title="Delete document" className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-200 px-2.5 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-50 focus:outline-none focus:ring-2 focus:ring-rose-300">
@@ -205,14 +222,74 @@ function DocumentsList({docs,onDelete,compact=false}) {
 }
 function TopicRow({topic,onQuiz}) {
   const evaluated=topic.attempted;
-  const color=topic.status==="Strong"?"bg-emerald-500":topic.status==="Medium"?"bg-amber-500":topic.status==="Weak"?"bg-rose-500":"bg-slate-300";
+  const quizAvailable=topic.quiz_available===true;
   const statusColor=topic.status==="Strong"?"bg-emerald-50 text-emerald-700":topic.status==="Medium"?"bg-amber-50 text-amber-700":topic.status==="Weak"?"bg-rose-50 text-rose-700":"bg-slate-100 text-slate-600";
-  return <div className="border border-slate-100 rounded-xl p-3"><div className="flex flex-wrap items-center gap-2 justify-between"><div className="font-semibold">{topic.name}</div><div className="flex items-center gap-2"><span className={`text-xs px-2 py-1 rounded-full ${statusColor}`}>{topic.status}</span><button onClick={()=>onQuiz(topic)} className="text-xs text-indigo-700 font-semibold">Take quiz →</button></div></div><div className="flex items-center gap-3 mt-3"><div className="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden"><div className={`h-full ${color}`} style={{width:`${evaluated?topic.accuracy:0}%`}}/></div><span className="text-xs text-slate-500 w-24 text-right">{evaluated?`${topic.accuracy}% score`:"Not evaluated"}</span></div><div className="grid sm:grid-cols-2 gap-1 text-xs text-slate-500 mt-3"><span>Knowledge gap: {evaluated?`${topic.knowledge_gap}%`:"Not evaluated"}</span><span>Past-paper frequency: {topic.exam_frequency==null?"Unavailable":`${topic.exam_frequency} paper(s)`}</span><span>Exam importance: {topic.exam_importance==null?"Unavailable":`${topic.exam_importance}% (estimated)`}</span><span>Priority score: {topic.priority==null?"Unavailable":`${topic.priority}/100`}</span></div>{topic.improvement!=null&&<div className={`text-xs mt-2 ${topic.improvement>0?"text-emerald-700":topic.improvement<0?"text-rose-700":"text-slate-500"}`}>Change from previous quiz: {topic.improvement>0?"+":""}{topic.improvement} percentage points</div>}{topic.source_documents?.length>0&&<div className="text-xs text-slate-400 mt-2">Syllabus sources: {topic.source_documents.join(", ")}</div>}</div>;
+  return <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-100 px-3 py-2.5">
+    <div className="min-w-0"><div className="break-words font-medium">{topic.name}</div>{topic.unit&&<div className="mt-0.5 text-xs text-slate-500">{topicUnitLabel(topic.unit)}</div>}</div>
+    <div className="flex shrink-0 items-center gap-3">
+      <span className={`rounded-full px-2 py-1 text-xs ${statusColor}`}>{evaluated?topic.status:"Not evaluated"}</span>
+      {quizAvailable&&<button onClick={()=>onQuiz(topic)} className="text-xs font-semibold text-indigo-700">Take quiz →</button>}
+    </div>
+  </div>;
 }
-function Gaps({stats,onQuiz}) {
-  return <><div><h1 className="text-2xl font-bold">Knowledge gap report</h1><p className="text-slate-500 mt-1">Weak topics receive higher priority, especially when they appear in past papers.</p></div>
-    <Section title="Your topic analysis">{stats.length?<div className="space-y-3">{stats.map(t=><TopicRow key={t.id} topic={t} onQuiz={onQuiz}/>)}</div>:<Empty text="Analyse your syllabus first to identify topics."/>}</Section>
-    <div className="text-xs text-slate-500">Classification: Weak &lt; 50% · Medium 50–79% · Strong ≥ 80%. Topics without a quiz result are Not Evaluated.</div>
+function PastQuestions({data}) {
+  return <><div><h1 className="text-2xl font-bold">Previous exam coverage</h1><p className="text-slate-500 mt-1">Topic-level coverage from verified questions in uploaded papers.</p></div>
+    <Section title="Extraction status">{data.documents?.length?<div className="space-y-2">{data.documents.map(doc=><div key={doc.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-3"><div><div className="text-sm font-medium">{doc.filename}</div>{doc.extraction_error&&<div className="text-xs text-rose-700 mt-1">{doc.extraction_error}</div>}</div><span className={`text-xs rounded-full px-2 py-1 ${doc.status==="Processed"?"bg-emerald-50 text-emerald-700":doc.status==="No Questions Detected"?"bg-amber-50 text-amber-700":"bg-rose-50 text-rose-700"}`}>{doc.status}</span></div>)}</div>:<Empty text="Upload a previous question paper to extract questions."/>}</Section>
+    <Section title="Previous Exam Coverage">
+      <div className="overflow-x-auto">
+        <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+          <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+            <tr><th scope="col" className="px-3 py-2.5">Topic</th><th scope="col" className="px-3 py-2.5">Previous Exam Coverage</th></tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {data.coverage?.length?data.coverage.map((topic,index)=><tr key={`${topic.topic_name}-${index}`}>
+              <th scope="row" className="max-w-md break-words px-3 py-3 font-medium text-slate-800">{topic.topic_name}</th>
+              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{topic.coverage_percent==null?"Coverage unavailable":`${topic.coverage_percent}%`}</td>
+            </tr>):<tr><td colSpan="2" className="px-3 py-4 text-center text-slate-500">Coverage unavailable</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </Section>
+  </>;
+}
+function Gaps({stats}) {
+  return <><div><h1 className="text-2xl font-bold">Knowledge gap report</h1><p className="text-slate-500 mt-1">Assessment results and verified previous-paper frequency by syllabus topic.</p></div>
+    <Section title="Knowledge Gap">
+      <div className="overflow-x-auto">
+        <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+          <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+            <tr>
+              <th scope="col" className="px-3 py-2.5">Topic</th>
+              <th scope="col" className="px-3 py-2.5">Your Score</th>
+              <th scope="col" className="px-3 py-2.5">Knowledge Gap</th>
+              <th scope="col" className="px-3 py-2.5">Past-Paper Frequency</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {stats.length?stats.map(topic=><tr key={topic.id}>
+              <th scope="row" className="max-w-md break-words px-3 py-3 font-medium text-slate-800">{topic.name}</th>
+              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{topic.accuracy==null?"Not assessed":`${topic.accuracy}%`}</td>
+              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{topic.knowledge_gap==null?"Not assessed":`${topic.knowledge_gap}%`}</td>
+              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{topic.exam_frequency==null?"Unavailable":`${topic.exam_frequency} question(s)`}</td>
+            </tr>):<tr><td colSpan="4" className="px-3 py-4 text-center text-slate-500">Analyse your syllabus to see topic results.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </Section>
+  </>;
+}
+function CoverageSections({stats,onQuiz}) {
+  const covered=stats.filter(topic=>topic.material_status!=="Material Not Found");
+  const missing=stats.filter(topic=>topic.material_status==="Material Not Found");
+  return <>
+    {covered.length>0&&<Section title="Topics with Available Study Material">
+      <div className="space-y-2">{covered.map(topic=><TopicRow key={topic.id} topic={topic} onQuiz={onQuiz}/>)}</div>
+    </Section>}
+    {missing.length>0&&<Section title="Topics Missing from Uploaded Study Material">
+      <ul className="list-disc space-y-1.5 pl-5 text-sm leading-6 text-slate-700">
+        {missing.map(topic=><li key={topic.id} className="break-words">{topic.name}</li>)}
+      </ul>
+    </Section>}
   </>;
 }
 function Quiz({topic,questions,answers,setAnswers,questionIndex,setQuestionIndex,result,onSubmit,busy,onRetest}) {
