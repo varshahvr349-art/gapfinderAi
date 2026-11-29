@@ -3,6 +3,26 @@
 A hackathon MVP built with **React + Tailwind CSS + FastAPI + SQLite + ChromaDB + Gemini (optional)**.
 
 It is designed around one central question: **What does this student not know, and what should they study next?**
+## Where GapFinder AI Can Be Used
+
+GapFinder AI is primarily designed for students preparing for competitive examinations that use objective-type questions.
+
+### Target Applications
+- **JEE Preparation:** Helps students identify weak concepts in Physics, Chemistry, and Mathematics.
+- **NEET Preparation:** Helps aspirants identify topics that need more practice in Biology, Physics, and Chemistry.
+- **SSC and Banking Exams:** Helps students identify weak areas in Quantitative Aptitude, Reasoning, English, and General Awareness.
+- **GATE Preparation:** Helps students identify gaps in subject knowledge and prioritize topics for revision using topic-wise diagnostic questions.
+
+### Problems It Solves
+- Students may not know which syllabus topics they have not understood.
+- They may spend too much time revising topics they already know.
+- They may struggle to decide which topics to study first.
+- They may find it difficult to prioritize topics based on knowledge gaps and estimated exam importance.
+
+### How GapFinder AI Helps
+It analyses the syllabus, study materials, and previous question papers to identify topics. It then generates diagnostic questions, evaluates student performance, identifies knowledge gaps, and creates a personalized revision plan.
+
+**Main Goal:** Help competitive exam aspirants understand what they need to improve and focus their preparation more effectively.
 
 ## Features
 - Demo login and student registration
@@ -28,7 +48,7 @@ It is designed around one central question: **What does this student not know, a
 - This is a prototype, not an exam prediction system. Show estimates as estimates.
 
 ## 1. Requirements
-- Python 3.10 or 3.11 recommended
+- Python 3.13 recommended
 - Node.js 18+ and npm
 - Internet for installing packages / downloading the embedding model
 - Optional Gemini API key
@@ -41,7 +61,7 @@ Open a terminal in the project folder:
 ### Windows PowerShell
 ```powershell
 cd backend
-py -3.11 -m venv .venv
+py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt
@@ -141,9 +161,9 @@ GapFinder_AI/
 ```
 
 ## 8. Troubleshooting
-- `py` not found: install Python and enable **Add Python to PATH**, then use `python` instead of `py -3.11`.
+- `py` not found: install Python and enable **Add Python to PATH**, then use `python` instead of `py -3.13`.
 - `npm` not found: install Node.js LTS and reopen the terminal.
 - Port 8000 busy: run `uvicorn app.main:app --reload --port 8001` and change `API` in `frontend/src/App.jsx`.
-- Chroma / Torch installation problems: use Python 3.11 in a fresh virtual environment.
+- Chroma / Torch installation problems: use Python 3.13 in a fresh virtual environment.
 - `TesseractNotFoundError`: install Tesseract OCR and set `TESSERACT_CMD` in `.env`, or add the executable to `PATH`.
 - Gemini errors: remove the key from `.env` temporarily; local fallback mode will still work.
