@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { BookOpen, Brain, CalendarDays, ChartNoAxesCombined, FileUp, GraduationCap, LogOut, MessageCircle, RefreshCw, Sparkles, Trash2 } from "lucide-react";
 
-const API = "http://127.0.0.1:8000";
+const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const card = "bg-white border border-slate-200 rounded-2xl shadow-sm";
 async function request(path, options={}) {
   const res = await fetch(API + path, options);
